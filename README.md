@@ -95,6 +95,7 @@
 
 ## Change Logs
 
+- `1.62.2`: Fixed the vocabulary search total on empty pages.
 - `1.62.1`: Disabled /swagger-json and /swagger-yml
 - `1.62.0`: Refresh token for Android too
 - `1.61.1`: Set cookie for Android users too
