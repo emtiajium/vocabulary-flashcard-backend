@@ -49,63 +49,82 @@ export default class VocabularyRepository extends Repository<Vocabulary> {
 
         const sortField = Sort.getField(SupportedSortFields.updatedAt, sort);
 
-        const currentPage = pageSize * (pageNumber - 1);
+        const offset = pageSize * (pageNumber - 1);
 
         const searchKeywordParameterPosition = 5;
 
-        const vocabularyQueryResult = await this.query(
+        const [{ results, total }]: SearchResult<VocabularySearchResponse>[] = await this.query(
             /* sql */ `
+                with
+                    matches as (
+                        select
+                            vocabulary.id,
+                            vocabulary.word,
+                            vocabulary."${sortField}" as sort_value,
+                            coalesce(
+                                json_agg(
+                                    json_build_object(
+                                        'id',
+                                        definition.id,
+                                        'meaning',
+                                        definition.meaning
+                                    )
+                                    order by
+                                        definition."createdAt"
+                                ) filter (
+                                    where
+                                        definition.id is not null
+                                ),
+                                '[]'
+                            ) as definitions,
+                            count("leitnerSystems"."userId")::integer::boolean as "isInLeitnerBox"
+                        from
+                            "Vocabulary" as vocabulary
+                            left join "Definition" as definition on vocabulary.id = definition."vocabularyId"
+                            left join "LeitnerSystems" as "leitnerSystems" on vocabulary.id = "leitnerSystems"."vocabularyId"
+                            and "leitnerSystems"."userId" = $1
+                        where
+                            vocabulary."cohortId" = $2 ${this.getSearchQuery(
+                                searchKeyword || '',
+                                vocabularySearchCoverage,
+                                searchKeywordParameterPosition,
+                            )} ${this.getFilteringQuery(fetchNotHavingDefinitionOnly, fetchFlashcard)}
+                        group by
+                            vocabulary.id,
+                            vocabulary."${sortField}"
+                    )
                 select
-                    vocabulary.id,
-                    vocabulary.word,
-                    coalesce(
-                        json_agg(
+                    array(
+                        select
                             json_build_object(
                                 'id',
-                                definition.id,
-                                'meaning',
-                                definition.meaning
+                                id,
+                                'word',
+                                word,
+                                'definitions',
+                                definitions,
+                                'isInLeitnerBox',
+                                "isInLeitnerBox"
                             )
-                            order by
-                                definition."createdAt"
-                        ) filter (
-                            where
-                                definition.id is not null
-                        ),
-                        '[]'
-                    ) as definitions,
-                    count("leitnerSystems"."userId")::integer::boolean as "isInLeitnerBox",
-                    (count(*) over ())::integer as "totalNumberOfVocabularies"
+                        from
+                            matches
+                        order by
+                            sort_value ${Sort.getDirection(SortDirection.DESC, sort)}
+                        offset
+                            $3
+                        limit
+                            $4
+                    ) as results,
+                    count(*)::integer as total
                 from
-                    "Vocabulary" as vocabulary
-                    left join "Definition" as definition on vocabulary.id = definition."vocabularyId"
-                    left join "LeitnerSystems" as "leitnerSystems" on vocabulary.id = "leitnerSystems"."vocabularyId"
-                    and "leitnerSystems"."userId" = $1
-                where
-                    vocabulary."cohortId" = $2 ${this.getSearchQuery(
-                        searchKeyword || '',
-                        vocabularySearchCoverage,
-                        searchKeywordParameterPosition,
-                    )} ${this.getFilteringQuery(fetchNotHavingDefinitionOnly, fetchFlashcard)}
-                group by
-                    vocabulary.id,
-                    vocabulary."${sortField}"
-                order by
-                    vocabulary."${sortField}" ${Sort.getDirection(SortDirection.DESC, sort)}
-                offset
-                    $3
-                limit
-                    $4;
+                    matches;
             `,
             searchKeyword
-                ? [userId, cohortId, currentPage, pageSize, searchKeyword.trim()]
-                : [userId, cohortId, currentPage, pageSize],
+                ? [userId, cohortId, offset, pageSize, searchKeyword.trim()]
+                : [userId, cohortId, offset, pageSize],
         );
 
-        return SearchResult.omitTotal<VocabularySearchResponse, { totalNumberOfVocabularies: number }>(
-            vocabularyQueryResult,
-            'totalNumberOfVocabularies',
-        );
+        return new SearchResult(results, total);
     }
 
     private getSearchQuery(
