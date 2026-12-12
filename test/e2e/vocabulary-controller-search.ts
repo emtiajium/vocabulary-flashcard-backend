@@ -787,6 +787,7 @@ describe('POST /v1/vocabularies/search', () => {
             };
 
             const baseVocabulary = getVocabularyWithDefinitions();
+            const secondMatchingDefinitionId = uuid.v4();
             const vocabulary = await createVocabulary(
                 {
                     ...baseVocabulary,
@@ -794,6 +795,16 @@ describe('POST /v1/vocabularies/search', () => {
                         {
                             ...baseVocabulary.definitions[0],
                             meaning: searchKeyword,
+                        },
+                        {
+                            ...baseVocabulary.definitions[0],
+                            id: secondMatchingDefinitionId,
+                            meaning: `Another ${searchKeyword}`,
+                        },
+                        {
+                            ...baseVocabulary.definitions[0],
+                            id: uuid.v4(),
+                            meaning: 'Unrelated definition',
                         },
                     ],
                 },
@@ -807,7 +818,11 @@ describe('POST /v1/vocabularies/search', () => {
             expect(status).toBe(200);
             const response = body as SearchResult<VocabularySearchResponse>;
             expect(response.results).toHaveLength(1);
+            expect(response.total).toBe(1);
             expect(response.results[0].id).toBe(vocabulary.id);
+            expect(response.results[0].definitions.map(({ id }) => id).sort()).toEqual(
+                [baseVocabulary.definitions[0].id, secondMatchingDefinitionId].sort(),
+            );
         });
 
         it('SHOULD return 200 OK WHEN vocabularySearchCoverage.examples is true AND an example exist matching the search keyword', async () => {

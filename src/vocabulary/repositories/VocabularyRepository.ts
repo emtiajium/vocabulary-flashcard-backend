@@ -7,6 +7,18 @@ import VocabularySearchCoverage from '@/vocabulary/domains/VocabularySearchCover
 import { ConflictException, Injectable } from '@nestjs/common';
 import VocabularySearchResponse from '@/vocabulary/domains/VocabularySearchResponse';
 
+const isInLeitnerBox = /* sql */ `
+    exists (
+        select
+            1
+        from
+            "LeitnerSystems" as "leitnerSystems"
+        where
+            "leitnerSystems"."vocabularyId" = vocabulary.id
+            and "leitnerSystems"."userId" = $1
+    )
+`;
+
 @Injectable()
 export default class VocabularyRepository extends Repository<Vocabulary> {
     constructor(private dataSource: DataSource) {
@@ -48,10 +60,9 @@ export default class VocabularyRepository extends Repository<Vocabulary> {
         } = vocabularySearchRequest;
 
         const sortField = Sort.getField(SupportedSortFields.updatedAt, sort);
-
+        const sortDirection = Sort.getDirection(SortDirection.DESC, sort);
         const offset = pageSize * (pageNumber - 1);
-
-        const searchKeywordParameterPosition = 5;
+        const { vocabularyPredicate, definitionPredicate } = this.getSearchPredicates(vocabularySearchCoverage);
 
         const [{ results, total }]: SearchResult<VocabularySearchResponse>[] = await this.query(
             /* sql */ `
@@ -59,104 +70,137 @@ export default class VocabularyRepository extends Repository<Vocabulary> {
                     matches as (
                         select
                             vocabulary.id,
-                            vocabulary.word,
-                            vocabulary."${sortField}" as sort_value,
-                            coalesce(
-                                json_agg(
-                                    json_build_object(
-                                        'id',
-                                        definition.id,
-                                        'meaning',
-                                        definition.meaning
-                                    )
-                                    order by
-                                        definition."createdAt"
-                                ) filter (
-                                    where
-                                        definition.id is not null
-                                ),
-                                '[]'
-                            ) as definitions,
-                            count("leitnerSystems"."userId")::integer::boolean as "isInLeitnerBox"
+                            vocabulary."${sortField}" as sort_value
                         from
                             "Vocabulary" as vocabulary
-                            left join "Definition" as definition on vocabulary.id = definition."vocabularyId"
-                            left join "LeitnerSystems" as "leitnerSystems" on vocabulary.id = "leitnerSystems"."vocabularyId"
-                            and "leitnerSystems"."userId" = $1
                         where
-                            vocabulary."cohortId" = $2 ${this.getSearchQuery(
-                                searchKeyword || '',
-                                vocabularySearchCoverage,
-                                searchKeywordParameterPosition,
-                            )} ${this.getFilteringQuery(fetchNotHavingDefinitionOnly, fetchFlashcard)}
-                        group by
-                            vocabulary.id,
-                            vocabulary."${sortField}"
+                            vocabulary."cohortId" = $2
+                            and (
+                                $5::text is null
+                                or ${vocabularyPredicate}
+                                or exists (
+                                    select
+                                        1
+                                    from
+                                        "Definition" as definition
+                                    where
+                                        definition."vocabularyId" = vocabulary.id
+                                        and (${definitionPredicate})
+                                )
+                            )
+                            ${this.getFilteringQuery(fetchNotHavingDefinitionOnly, fetchFlashcard)}
+                    ),
+                    page as (
+                        select
+                            id,
+                            sort_value
+                        from
+                            matches
+                        order by
+                            sort_value ${sortDirection},
+                            id
+                        offset
+                            $3
+                        limit
+                            $4
                     )
                 select
                     array(
                         select
                             json_build_object(
                                 'id',
-                                id,
+                                vocabulary.id,
                                 'word',
-                                word,
+                                vocabulary.word,
                                 'definitions',
-                                definitions,
+                                coalesce(
+                                    (
+                                        select
+                                            json_agg(
+                                                json_build_object(
+                                                    'id',
+                                                    definition.id,
+                                                    'meaning',
+                                                    definition.meaning
+                                                )
+                                                order by
+                                                    definition."createdAt"
+                                            )
+                                        from
+                                            "Definition" as definition
+                                        where
+                                            definition."vocabularyId" = vocabulary.id
+                                            and (
+                                                $5::text is null
+                                                or ${vocabularyPredicate}
+                                                or ${definitionPredicate}
+                                            )
+                                    ),
+                                    '[]'
+                                ),
                                 'isInLeitnerBox',
-                                "isInLeitnerBox"
+                                ${isInLeitnerBox}
                             )
                         from
-                            matches
+                            page
+                            join "Vocabulary" as vocabulary on vocabulary.id = page.id
                         order by
-                            sort_value ${Sort.getDirection(SortDirection.DESC, sort)}
-                        offset
-                            $3
-                        limit
-                            $4
+                            page.sort_value ${sortDirection},
+                            page.id
                     ) as results,
                     count(*)::integer as total
                 from
                     matches;
             `,
-            searchKeyword
-                ? [userId, cohortId, offset, pageSize, searchKeyword.trim()]
-                : [userId, cohortId, offset, pageSize],
+            [userId, cohortId, offset, pageSize, searchKeyword?.trim() || null],
         );
 
         return new SearchResult(results, total);
     }
 
-    private getSearchQuery(
-        searchKeyword: string,
-        vocabularySearchCoverage: VocabularySearchCoverage = { word: true } as VocabularySearchCoverage,
-        queryParameterPosition: number,
-    ): string {
-        if (searchKeyword.trim().length === 0) {
-            return ``;
-        }
+    private getSearchPredicates(coverage: VocabularySearchCoverage = { word: true } as VocabularySearchCoverage): {
+        vocabularyPredicate: string;
+        definitionPredicate: string;
+    } {
+        const matchesKeyword = (column: string): string =>
+            `(${column} ILIKE '%' || $5 || '%' or to_tsvector(coalesce(${column}, '')) @@ plainto_tsquery($5))`;
 
-        const searchBuilder: Record<string, string> = {
-            word: `(vocabulary.word ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(vocabulary.word, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
-            linkerWords: `(vocabulary."linkerWords"::TEXT ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(vocabulary."linkerWords"::TEXT, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
-            genericNotes: `(vocabulary."genericNotes"::TEXT ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(vocabulary."genericNotes"::TEXT, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
-            meaning: `(definition.meaning ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(definition.meaning, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
-            examples: `(definition.examples::TEXT ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(definition.examples::TEXT, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
-            notes: `(definition.notes::TEXT ILIKE '%' || $${queryParameterPosition} || '%' or to_tsvector(coalesce(definition.notes::TEXT, '')) @@ plainto_tsquery($${queryParameterPosition}))`,
+        const buildPredicate = (columns: Partial<Record<keyof VocabularySearchCoverage, string>>): string =>
+            Object.entries(columns)
+                .filter(([field]) => coverage[field as keyof VocabularySearchCoverage])
+                .map(([, column]) => matchesKeyword(column))
+                .join(' or ') || 'false';
+
+        return {
+            vocabularyPredicate: buildPredicate({
+                word: 'vocabulary.word',
+                linkerWords: 'vocabulary."linkerWords"::text',
+                genericNotes: 'vocabulary."genericNotes"::text',
+            }),
+            definitionPredicate: buildPredicate({
+                meaning: 'definition.meaning',
+                examples: 'definition.examples::text',
+                notes: 'definition.notes::text',
+            }),
         };
-
-        (Object.keys(searchBuilder) as (keyof VocabularySearchCoverage)[]).forEach((key) => {
-            if (!vocabularySearchCoverage[key]) {
-                delete searchBuilder[key];
-            }
-        });
-
-        return `AND (${Object.values(searchBuilder).join(' OR ')})`;
     }
 
     private getFilteringQuery(fetchNotHavingDefinitionOnly: boolean, fetchFlashcard: boolean): string {
-        return `${fetchNotHavingDefinitionOnly ? `AND definition IS NULL` : ''}
-        ${fetchFlashcard || fetchFlashcard === undefined ? `` : `AND "leitnerSystems"."userId" IS NULL`}`;
+        const hasDefinition = /* sql */ `
+            exists (
+                select
+                    1
+                from
+                    "Definition" as definition
+                where
+                    definition."vocabularyId" = vocabulary.id
+            )
+        `;
+
+        return `
+            ${fetchNotHavingDefinitionOnly ? `and not ${hasDefinition}` : ''}
+            ${fetchFlashcard || fetchFlashcard === undefined ? '' : `and not ${isInLeitnerBox}`}
+        `;
     }
 
     async findVocabularyById(id: string, userId: string): Promise<Vocabulary> {
