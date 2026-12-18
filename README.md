@@ -10,7 +10,7 @@
 
 ###### Prerequisites
 
-➜ Install Node 26.13.1 using [nvm](https://github.com/nvm-sh/nvm)
+➜ Use [nvm](https://github.com/nvm-sh/nvm) to install and select Node.js 26.15.1 with `nvm install` from the repository root.
 
 ➜ Install [docker](https://docs.docker.com/get-docker/) and [docker-compose](https://docs.docker.com/compose/install/)
 
@@ -95,6 +95,7 @@
 
 ## Change Logs
 
+- `1.62.4`: Upgraded Node.js to 26.15.1 to fix CVE-2026-143945.
 - `1.62.3`: Reverted the vocabulary search pagination fix
 - `1.62.2`: Fixed the vocabulary search total on empty pages
 - `1.62.1`: Disabled /swagger-json and /swagger-yml
